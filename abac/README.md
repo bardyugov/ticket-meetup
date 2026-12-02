@@ -12,12 +12,13 @@
 
 ## Запуск
 
-Из папки `abac` выполните команды.
+Соберите образ и запустите контейнер из папки `abac`.
 
 ```bash
 export AUTH_TOKENS='{"anna":"demo-anna","boris":"demo-boris","maria":"demo-maria","oleg":"demo-oleg","pavel":"demo-pavel"}'
-export PORT=18082
-go run -tags nomsgpack .
+docker build -t ticket-meetup-abac .
+docker run --rm --name ticket-meetup-abac -p 127.0.0.1:18082:8080 \
+  -e AUTH_TOKENS -e GIN_MODE=release ticket-meetup-abac
 ```
 
 ## Проверка
