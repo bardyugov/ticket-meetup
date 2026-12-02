@@ -1,0 +1,42 @@
+name: Ticket project PR
+on:
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  ticket-services:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tickets/go.mod
+          cache-dependency-path: |
+            booking/go.sum
+            tickets/go.sum
+      - name: Regenerate SQL and test Go
+        run: |
+          go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.30.0
+          for service in booking tickets; do
+            (cd "$service" && sqlc generate && go vet -tags nomsgpack ./... && go test -tags nomsgpack ./...)
+          done
+          git diff --exit-code
+      - name: Start PostgreSQL, Flyway, Kafka, Vault and Go services
+        run: docker compose up --build -d --wait --wait-timeout 180
+      - name: Validate Flyway migrations
+        run: |
+          docker compose run --rm migrate-booking validate
+          docker compose run --rm migrate-tickets validate
+      - name: Book, decode, validate and redeem a QR ticket
+        working-directory: tickets
+        env:
+          SMOKE_BOOKING: http://127.0.0.1:18080
+          SMOKE_TICKETS: http://127.0.0.1:18081
+        run: go test -tags nomsgpack -run TestCourseworkSmoke -count=1 -v
+      - name: Print service logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Stop test environment
+        if: always()
+        run: docker compose down -v
