@@ -1,0 +1,147 @@
+x-auth: &auth '{"demo-organizer":{"id":"org-1","role":"organizer"},"demo-participant":{"id":"guest-1","role":"participant"},"demo-guest2":{"id":"guest-2","role":"participant"},"demo-controller":{"id":"gate-1","role":"controller"}}'
+x-flyway: &flyway
+  image: redgate/flyway:11.20.0
+  platform: linux/amd64
+  command: migrate
+  depends_on:
+    postgres:
+      condition: service_healthy
+x-flyway-env: &flyway-env
+  FLYWAY_URL: jdbc:postgresql://postgres:5432/meetup
+  FLYWAY_USER: meetup
+  FLYWAY_PASSWORD: local-demo
+  FLYWAY_LOCATIONS: filesystem:/flyway/sql
+  FLYWAY_CONNECT_RETRIES: 10
+x-app-env: &app-env
+  AUTH_TOKENS: *auth
+  KAFKA_BROKERS: kafka:9092
+  GIN_MODE: release
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: meetup
+      POSTGRES_PASSWORD: local-demo
+      POSTGRES_DB: meetup
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -h 127.0.0.1 -U meetup -d meetup"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate-booking:
+    <<: *flyway
+    environment:
+      <<: *flyway-env
+      FLYWAY_SCHEMAS: booking
+    volumes:
+      - ./booking/migrations:/flyway/sql:ro
+
+  migrate-tickets:
+    <<: *flyway
+    environment:
+      <<: *flyway-env
+      FLYWAY_SCHEMAS: tickets
+    volumes:
+      - ./tickets/migrations:/flyway/sql:ro
+
+  kafka:
+    image: apache/kafka:4.0.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false'
+    healthcheck:
+      test: [CMD, /opt/kafka/bin/kafka-topics.sh, --bootstrap-server, "kafka:9092", --list]
+      interval: 4s
+      timeout: 5s
+      retries: 30
+
+  kafka-init:
+    image: apache/kafka:4.0.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: [/opt/kafka/bin/kafka-topics.sh]
+    command: [--bootstrap-server, "kafka:9092", --create, --if-not-exists, --topic, booking.confirmed.v1, --partitions, '1', --replication-factor, '1']
+
+  vault:
+    image: hashicorp/vault:1.19.5
+    command: [server, -dev, -dev-listen-address=0.0.0.0:8200]
+    environment:
+      SKIP_SETCAP: '1'
+      VAULT_DEV_ROOT_TOKEN_ID: dev-bootstrap
+      VAULT_ADDR: http://127.0.0.1:8200
+    healthcheck:
+      test: [CMD, vault, status]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  vault-init:
+    image: hashicorp/vault:1.19.5
+    user: '0'
+    entrypoint: [/bin/sh, /setup/init-vault.sh]
+    environment:
+      VAULT_ADDR: http://vault:8200
+      VAULT_TOKEN: dev-bootstrap
+    depends_on:
+      vault:
+        condition: service_healthy
+    volumes:
+      - ./deploy:/setup:ro
+      - vault-auth:/vault-auth
+
+  booking:
+    build: ./booking
+    environment:
+      <<: *app-env
+      DATABASE_URL: "postgres://meetup:local-demo@postgres:5432/meetup?sslmode=disable"
+    ports: ["127.0.0.1:${BOOKING_PORT:-18080}:8080"]
+    healthcheck:
+      test: [CMD, wget, -qO-, http://127.0.0.1:8080/health]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    depends_on:
+      migrate-booking:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+
+  tickets:
+    build: ./tickets
+    environment:
+      <<: *app-env
+      DATABASE_URL: "postgres://meetup:local-demo@postgres:5432/meetup?sslmode=disable"
+      BOOKING_URL: http://booking:8080
+      VAULT_ADDR: http://vault:8200
+      VAULT_TOKEN_FILE: /vault-auth/tickets
+    volumes:
+      - vault-auth:/vault-auth:ro
+    ports: ["127.0.0.1:${TICKETS_PORT:-18081}:8080"]
+    healthcheck:
+      test: [CMD, wget, -qO-, http://127.0.0.1:8080/health]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    depends_on:
+      migrate-tickets:
+        condition: service_completed_successfully
+      kafka-init:
+        condition: service_completed_successfully
+      vault-init:
+        condition: service_completed_successfully
+
+volumes:
+  vault-auth:
